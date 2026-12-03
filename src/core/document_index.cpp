@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "core/document_index.h"
 
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
+
 namespace engine {
 
 PerspectiveSpec to_perspective_spec(const v1::Perspective& p) {
@@ -14,7 +17,26 @@ PerspectiveSpec to_perspective_spec(const v1::Perspective& p) {
     return s;
 }
 
-DocumentIndex::DocumentIndex(v1::Document document) : document_(std::move(document)) {
+namespace {
+uint64_t fnv1a(const std::string& bytes) {
+    uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : bytes) h = (h ^ c) * 1099511628211ull;
+    return h;
+}
+
+uint64_t slide_hash(const v1::Slide& s) {
+    std::string bytes;
+    google::protobuf::io::StringOutputStream raw(&bytes);
+    google::protobuf::io::CodedOutputStream out(&raw);
+    out.SetSerializationDeterministic(true);  // map order must not change the hash
+    s.SerializeToCodedStream(&out);
+    out.Trim();
+    return fnv1a(bytes);
+}
+}  // namespace
+
+DocumentIndex::DocumentIndex(v1::Document document, uint64_t revision)
+    : document_(std::move(document)), revision_(revision) {
     if (document_.canvas().width() > 0 && document_.canvas().height() > 0) {
         canvas_w_ = document_.canvas().width();
         canvas_h_ = document_.canvas().height();
@@ -35,6 +57,7 @@ DocumentIndex::DocumentIndex(v1::Document document) : document_(std::move(docume
             sr.slide = &s;
             sr.presentation = static_cast<uint32_t>(presentations.size() - 1);
             sr.container = add_container(s.elements(), s.has_perspective() ? &s.perspective() : nullptr);
+            sr.content_hash = slide_hash(s);
             slides.push_back(sr);
         }
     }

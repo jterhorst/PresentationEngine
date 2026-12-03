@@ -20,11 +20,24 @@ namespace {
 constexpr int32_t kSlideLayerZ = 100;
 
 struct Ctx {
-    const DocumentIndex& doc;
     const OutputDesc& out;
     const ResourceSizes& resources;
     double cw, ch;
+    // How much of the output the canvas covers, per axis, in clip units: an
+    // output of another shape (a 4:3 video wall) fits the canvas centered,
+    // with black bars, rather than stretching it.
+    double sx = 1, sy = 1;
 };
+
+Ctx make_ctx(const OutputDesc& out, const ResourceSizes& resources, double cw, double ch) {
+    Ctx c{out, resources, cw, ch};
+    if (out.width && out.height && cw > 0 && ch > 0) {
+        const double s = std::min(out.width / cw, out.height / ch);
+        c.sx = cw * s / out.width;
+        c.sy = ch * s / out.height;
+    }
+    return c;
+}
 
 TransformSpec to_spec(const v1::Transform& t) {
     TransformSpec s;
@@ -49,14 +62,15 @@ void expand(TransformSpec& s, double m) {
     s.anchor = {(px - s.position.x) / s.size.x, (py - s.position.y) / s.size.y};
 }
 
-void set_clip(DrawParams& p, const Projected& pr, double cw, double ch) {
+void set_clip(DrawParams& p, const Projected& pr, const Ctx& ctx) {
     for (int i = 0; i < 4; ++i) {
         const double w = pr.w[i];
-        p.clip[i] = {static_cast<float>((pr.corners[i].x / cw * 2 - 1) * w),
-                     static_cast<float>((1 - pr.corners[i].y / ch * 2) * w), 0, static_cast<float>(w)};
+        p.clip[i] = {static_cast<float>((pr.corners[i].x / ctx.cw * 2 - 1) * ctx.sx * w),
+                     static_cast<float>((1 - pr.corners[i].y / ctx.ch * 2) * ctx.sy * w), 0, static_cast<float>(w)};
     }
 }
 
+// The whole output: offscreen passes are output-sized, so a crossfade copies them 1:1.
 void set_fullscreen(DrawParams& p) {
     p.clip[0] = {-1, 1, 0, 1};
     p.clip[1] = {1, 1, 0, 1};
@@ -64,9 +78,18 @@ void set_fullscreen(DrawParams& p) {
     p.clip[3] = {-1, -1, 0, 1};
 }
 
+// The canvas's rectangle in the output (all of it unless the shapes differ).
+void set_canvas(DrawParams& p, const Ctx& ctx) {
+    const auto x = static_cast<float>(ctx.sx), y = static_cast<float>(ctx.sy);
+    p.clip[0] = {-x, y, 0, 1};
+    p.clip[1] = {x, y, 0, 1};
+    p.clip[2] = {x, -y, 0, 1};
+    p.clip[3] = {-x, -y, 0, 1};
+}
+
 void set_common(DrawParams& p, const Ctx& ctx) {
     p.target_size = {static_cast<float>(ctx.out.width), static_cast<float>(ctx.out.height)};
-    p.aa = static_cast<float>(ctx.cw / ctx.out.width);
+    p.aa = static_cast<float>(ctx.cw / (ctx.out.width * ctx.sx));  // canvas units per output pixel
 }
 
 void set_blend(DrawParams& p, v1::BlendMode mode, v1::BlendSpace space) {
@@ -108,7 +131,9 @@ void apply_fit(v1::ContentFit fit, double iw, double ih, TransformSpec& s, float
     }
 }
 
-void add_element(const Ctx& ctx, const ElementRef& ref, const ResolvedCamera& camera, RenderList& list) {
+// `doc` owns media elements' resources; stage layouts have none (nullptr).
+void add_element(const Ctx& ctx, const DocumentIndex* doc, const ElementRef& ref, const ResolvedCamera& camera,
+                 RenderList& list) {
     const v1::Element& e = *ref.element;
     if (e.hidden()) return;
     DrawItem d;
@@ -147,13 +172,13 @@ void add_element(const Ctx& ctx, const ElementRef& ref, const ResolvedCamera& ca
         p.kind = static_cast<uint32_t>(DrawKind::Texture);
         d.texture0 = ref.resource;
     } else if (e.has_media()) {
-        if (ref.media_index < 0) return;
-        const uint32_t res = ctx.doc.media_resources[ref.media_index];
+        if (!doc || ref.media_index < 0) return;
+        const uint32_t res = doc->media_resources[ref.media_index];
         uint32_t iw = 0, ih = 0;
         if (res == kNoResource || !ctx.resources.size_of(res, iw, ih)) return;
         p.kind = static_cast<uint32_t>(DrawKind::Texture);
         d.texture0 = res;
-        const auto& mr = ctx.doc.document().media(ref.media_index);
+        const auto& mr = doc->document().media(ref.media_index);
         const double nw = mr.natural_size().width() ? mr.natural_size().width() : iw;
         const double nh = mr.natural_size().height() ? mr.natural_size().height() : ih;
         apply_fit(e.media().fit(), nw, nh, spec, p.uv_rect);
@@ -165,17 +190,13 @@ void add_element(const Ctx& ctx, const ElementRef& ref, const ResolvedCamera& ca
 
     const Projected pr = project(spec, camera);
     if (!pr.visible) return;
-    set_clip(p, pr, ctx.cw, ctx.ch);
+    set_clip(p, pr, ctx);
     d.sort_depth = static_cast<float>(pr.depth);
     list.draws.push_back(d);
 }
 
-void add_container(const Ctx& ctx, const ContainerRef& c, RenderList& list) {
-    const ResolvedCamera camera = resolve_camera(ctx.cw, ctx.ch, c.camera);
-    const size_t start = list.draws.size();
-    for (uint32_t i = 0; i < c.element_count; ++i)
-        add_element(ctx, ctx.doc.elements[c.first_element + i], camera, list);
-    // Back to front by center depth; insertion sort is stable and never allocates.
+// Back to front by center depth; insertion sort is stable and never allocates.
+void sort_by_depth(RenderList& list, size_t start) {
     auto first = list.draws.begin() + static_cast<ptrdiff_t>(start);
     for (auto it = first; it != list.draws.end(); ++it)
         std::rotate(std::upper_bound(first, it, *it,
@@ -183,19 +204,29 @@ void add_container(const Ctx& ctx, const ContainerRef& c, RenderList& list) {
                     it, it + 1);
 }
 
-void add_background(const Ctx& ctx, const v1::Background& bg, RenderList& list) {
+// `doc` is the revision the container came from; layers can differ (see LiveState).
+void add_container(const Ctx& ctx, const DocumentIndex& doc, const ContainerRef& c, RenderList& list) {
+    const ResolvedCamera camera = resolve_camera(ctx.cw, ctx.ch, c.camera);
+    const size_t start = list.draws.size();
+    for (uint32_t i = 0; i < c.element_count; ++i)
+        add_element(ctx, &doc, doc.elements[c.first_element + i], camera, list);
+    sort_by_depth(list, start);
+}
+
+// Media for an operator-set background resolves against the current revision.
+void add_background(const Ctx& ctx, const DocumentIndex& doc, const v1::Background& bg, RenderList& list) {
     DrawItem d;
     DrawParams& p = d.params;
     set_common(p, ctx);
     set_blend(p, v1::BLEND_MODE_NORMAL, v1::BLEND_SPACE_LINEAR);
-    set_fullscreen(p);
+    set_canvas(p, ctx);
     if (bg.has_color()) {
         p.kind = static_cast<uint32_t>(DrawKind::Solid);
         p.fill = to_linear_premultiplied(bg.color());
     } else if (bg.has_media()) {
-        auto m = ctx.doc.find_media(bg.media().media_id());
+        auto m = doc.find_media(bg.media().media_id());
         if (!m) return;
-        const uint32_t res = ctx.doc.media_resources[*m];
+        const uint32_t res = doc.media_resources[*m];
         uint32_t iw = 0, ih = 0;
         if (res == kNoResource || !ctx.resources.size_of(res, iw, ih)) return;
         p.kind = static_cast<uint32_t>(DrawKind::Texture);
@@ -205,7 +236,7 @@ void add_background(const Ctx& ctx, const v1::Background& bg, RenderList& list) 
         apply_fit(bg.media().fit(), iw, ih, s, p.uv_rect);
         if (s.size.x != ctx.cw || s.size.y != ctx.ch) {
             const Projected pr = project(s, resolve_camera(ctx.cw, ctx.ch, {}));
-            set_clip(p, pr, ctx.cw, ctx.ch);
+            set_clip(p, pr, ctx);
         }
     } else {
         return;  // transparent, live input and sources: later phases
@@ -237,7 +268,7 @@ void resolve(const LiveState& state, Nanos t, const OutputDesc& out, const Resou
         return;
     }
     const DocumentIndex& doc = *state.document;
-    const Ctx ctx{doc, out, resources, doc.canvas_width(), doc.canvas_height()};
+    const Ctx ctx = make_ctx(out, resources, doc.canvas_width(), doc.canvas_height());
 
     // Fixtures sorted by layer z; fixed-size scratch, no allocation.
     std::array<uint32_t, kMaxFixtures> order{};
@@ -250,20 +281,29 @@ void resolve(const LiveState& state, Nanos t, const OutputDesc& out, const Resou
     const bool dissolving = state.transition_running(t);
     if (dissolving) {
         // Each side of the dissolve renders to its own pooled texture first.
+        const bool bg = state.background_in_transition;
         begin_pass(list, 0, {});
-        if (state.previous_slide != kNone) add_container(ctx, doc.slides[state.previous_slide].container, list);
+        if (bg && state.previous_background)
+            add_background(ctx, state.previous_background_doc ? *state.previous_background_doc : doc,
+                           *state.previous_background, list);
+        if (state.previous_slide != kNone)
+            add_container(ctx, *state.previous_doc, state.previous_doc->slides[state.previous_slide].container, list);
         end_pass(list);
         begin_pass(list, 1, {});
-        if (state.slide != kNone) add_container(ctx, doc.slides[state.slide].container, list);
+        if (bg && state.background)
+            add_background(ctx, state.background_doc ? *state.background_doc : doc, *state.background, list);
+        if (state.slide != kNone)
+            add_container(ctx, *state.slide_doc, state.slide_doc->slides[state.slide].container, list);
         end_pass(list);
         list.offscreen_slots = 2;
     }
     begin_pass(list, kOutputTarget, {0, 0, 0, 1});
 
-    if (state.background) add_background(ctx, *state.background, list);
+    if (state.background && !(dissolving && state.background_in_transition))
+        add_background(ctx, state.background_doc ? *state.background_doc : doc, *state.background, list);
     uint32_t f = 0;
     for (; f < n && doc.fixtures[order[f]].fixture->z() < kSlideLayerZ; ++f)
-        add_container(ctx, doc.fixtures[order[f]].container, list);
+        add_container(ctx, doc, doc.fixtures[order[f]].container, list);
 
     if (dissolving) {
         DrawItem d;
@@ -277,10 +317,26 @@ void resolve(const LiveState& state, Nanos t, const OutputDesc& out, const Resou
         d.offscreen_inputs = true;
         list.draws.push_back(d);
     } else if (state.slide != kNone) {
-        add_container(ctx, doc.slides[state.slide].container, list);
+        add_container(ctx, *state.slide_doc, state.slide_doc->slides[state.slide].container, list);
     }
 
-    for (; f < n; ++f) add_container(ctx, doc.fixtures[order[f]].container, list);
+    for (; f < n; ++f) add_container(ctx, doc, doc.fixtures[order[f]].container, list);
+    end_pass(list);
+}
+
+void resolve_stage(const StageView& stage, const OutputDesc& out, const ResourceSizes& resources, RenderList& list) {
+    list.reset();
+    if (!stage.layout) {
+        begin_pass(list, kOutputTarget, {0, 0, 0, 1});
+        end_pass(list);
+        return;
+    }
+    const Ctx ctx = make_ctx(out, resources, stage.canvas_w, stage.canvas_h);
+    // The layout's background may be transparent: fill + key outputs carry that alpha.
+    begin_pass(list, kOutputTarget, to_linear_premultiplied(stage.layout->background()));
+    const ResolvedCamera camera = resolve_camera(ctx.cw, ctx.ch, stage.camera);
+    for (const auto& ref : stage.elements) add_element(ctx, nullptr, ref, camera, list);
+    sort_by_depth(list, 0);
     end_pass(list);
 }
 

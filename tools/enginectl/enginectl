@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""enginectl: poke a running engine from the terminal.
+
+    enginectl status
+    enginectl load scenes/02_lyrics_dissolve.scene.json      # the scene's document
+    enginectl take <presentation_id> <slide_id>
+    enginectl next | prev                                    # within the live presentation
+    enginectl retake
+    enginectl clear [all|slide|background|fixtures]
+    enginectl thumb <presentation_id> <slide_id> out.png
+    enginectl watch                                          # print state events and heartbeats
+
+Connects as a TOOL client (an observer unless the seat is vacant), so it asks
+for control first when a command needs it. ENGINE_SOCKET overrides the socket.
+"""
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+HERE = pathlib.Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+GEN = ROOT / "build" / "py"
+
+
+def load_protos():
+    if not (GEN / "engine" / "v1" / "envelope_pb2.py").exists():
+        GEN.mkdir(parents=True, exist_ok=True)
+        protos = [str(p) for p in (ROOT / "proto").rglob("*.proto")]
+        subprocess.check_call([sys.executable, "-m", "grpc_tools.protoc", f"-I{ROOT / 'proto'}",
+                               f"--python_out={GEN}", *protos])
+    sys.path[:0] = [str(GEN), str(HERE)]
+    from engine.v1 import envelope_pb2, session_pb2, document_pb2, command_pb2, preview_pb2, common_pb2, output_pb2  # noqa
+    import types
+    pb = types.SimpleNamespace()
+    for mod in (common_pb2, session_pb2, document_pb2, command_pb2, preview_pb2, output_pb2, envelope_pb2):
+        for k in dir(mod):
+            if not k.startswith("_"):
+                setattr(pb, k, getattr(mod, k))
+    return pb
+
+
+def scene_document(pb, path):
+    """A ReferenceScene's document, with media paths made absolute (the engine reads them)."""
+    from google.protobuf import json_format
+    scene = json.loads(pathlib.Path(path).read_text())
+    doc = scene.get("document", scene)
+    for m in doc.get("media", []):
+        hp = m.get("hintPath") or m.get("hint_path")
+        if hp and not os.path.isabs(hp):
+            m["hintPath"] = str((pathlib.Path(path).parent / hp).resolve())
+            m.pop("hint_path", None)
+    return json_format.ParseDict(doc, pb.Document())
+
+
+def ensure_control(c, pb):
+    if c.welcome.role == pb.ROLE_CONTROLLER:
+        return
+    c.request(control_request=pb.ControlRequest(display_name="enginectl"))
+    role = c.wait_for("role_changed", 2).role_changed.your_role
+    if role != pb.ROLE_CONTROLLER:
+        sys.exit("enginectl: the seat is taken; ask the controller for a PIN (not supported here)")
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.exit(__doc__)
+    pb = load_protos()
+    from engine_client import Client, EngineError
+    c = Client(pb)
+    c.hello()
+    cmd = argv[1]
+    try:
+        if cmd == "status":
+            snap = c.wait_for("state_snapshot").state_snapshot
+            print(snap)
+        elif cmd == "load":
+            ensure_control(c, pb)
+            r = c.request(load_document=pb.LoadDocument(document=scene_document(pb, argv[2])))
+            print("revision", r.reply.ok.revision)
+        elif cmd == "take":
+            ensure_control(c, pb)
+            c.request(command=pb.Command(take_slide=pb.TakeSlide(presentation_id=argv[2], slide_id=argv[3])))
+        elif cmd in ("next", "prev"):
+            ensure_control(c, pb)
+            doc = c.wait_for("document").document.document
+            snap = c.wait_for("state_snapshot").state_snapshot
+            slides = [(p.id, s.id) for p in doc.presentations for s in p.slides]
+            cur = (snap.slide.presentation_id, snap.slide.slide_id) if snap.HasField("slide") else None
+            i = slides.index(cur) if cur in slides else -1
+            i = max(0, min(len(slides) - 1, i + (1 if cmd == "next" else -1)))
+            c.request(command=pb.Command(take_slide=pb.TakeSlide(presentation_id=slides[i][0], slide_id=slides[i][1])))
+            print("took", *slides[i])
+        elif cmd == "retake":
+            ensure_control(c, pb)
+            c.request(command=pb.Command(retake=pb.Retake()))
+        elif cmd == "clear":
+            ensure_control(c, pb)
+            layer = {"all": pb.LAYER_TARGET_ALL, "slide": pb.LAYER_TARGET_SLIDE,
+                     "background": pb.LAYER_TARGET_BACKGROUND,
+                     "fixtures": pb.LAYER_TARGET_FIXTURES}[argv[2] if len(argv) > 2 else "all"]
+            c.request(command=pb.Command(clear_layer=pb.ClearLayer(layer=layer)))
+        elif cmd == "thumb":
+            r = c.request(thumbnail_request=pb.ThumbnailRequest(presentation_id=argv[2], slide_id=argv[3],
+                                                                max_size=pb.Size(width=640)))
+            pathlib.Path(argv[4]).write_bytes(r.thumbnail.png)
+            print(f"wrote {argv[4]} ({r.thumbnail.size.width}x{r.thumbnail.size.height})")
+        elif cmd == "watch":
+            while True:
+                m = c.next(timeout=3600)
+                kind = m.WhichOneof("body")
+                if kind == "heartbeat":
+                    outs = ", ".join(f"{o.output_id} {o.measured_fps:.2f}fps dropped={o.frames_dropped}"
+                                     for o in m.heartbeat.outputs)
+                    print(f"heartbeat state={m.heartbeat.state_revision} doc={m.heartbeat.document_revision} {outs}")
+                elif kind != "preview_frame":
+                    print(kind, str(getattr(m, kind)).strip().replace("\n", " "))
+        else:
+            sys.exit(__doc__)
+    except EngineError as e:
+        sys.exit(f"enginectl: {e}")
+    finally:
+        c.close()
+
+
+if __name__ == "__main__":
+    main(sys.argv)

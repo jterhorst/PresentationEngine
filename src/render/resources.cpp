@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "render/resources.h"
 
+#include <algorithm>
+#include <atomic>
+#include <thread>
+
 namespace engine {
 
 namespace {
@@ -37,16 +41,32 @@ PrepareReport prepare_resources(DocumentIndex& doc, rhi::Device& device, TextRas
         doc.media_resources[i] = upload(device, bmp, "media", report);
         ++report.media_textures;
     }
-    for (auto& ref : doc.elements) {
-        const v1::Element& e = *ref.element;
-        if (!e.has_text()) continue;
-        HalfBitmap bmp;
-        std::string error;
-        if (!text.rasterize(e.text(), e.transform().size().x(), e.transform().size().y(), scale, bmp, error)) {
-            report.warnings.push_back("text " + e.id() + ": " + error);
+    // Text rasterizes on every core (Core Text objects aren't shared between
+    // threads); only the uploads run on the calling thread.
+    std::vector<ElementRef*> texts;
+    for (auto& ref : doc.elements)
+        if (ref.element->has_text()) texts.push_back(&ref);
+    std::vector<HalfBitmap> bitmaps(texts.size());
+    std::vector<std::string> errors(texts.size());
+    std::vector<char> ok(texts.size(), 0);
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        for (size_t i; (i = next.fetch_add(1)) < texts.size();) {
+            const v1::Element& e = *texts[i]->element;
+            ok[i] = text.rasterize(e.text(), e.transform().size().x(), e.transform().size().y(), scale, bitmaps[i], errors[i]);
+        }
+    };
+    const unsigned workers = std::min<unsigned>(std::max(1u, std::thread::hardware_concurrency()), 8u);
+    std::vector<std::thread> pool;
+    for (unsigned w = 1; w < workers && w < texts.size(); ++w) pool.emplace_back(work);
+    work();
+    for (auto& t : pool) t.join();
+    for (size_t i = 0; i < texts.size(); ++i) {
+        if (!ok[i]) {
+            report.warnings.push_back("text " + texts[i]->element->id() + ": " + errors[i]);
             continue;
         }
-        ref.resource = upload(device, bmp, "text", report);
+        texts[i]->resource = upload(device, bitmaps[i], "text", report);
         ++report.text_textures;
     }
     return report;

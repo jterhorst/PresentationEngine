@@ -24,12 +24,18 @@ struct Rgba {
     bool operator==(const Rgba&) const = default;
 };
 
+// How an underline draws (CharStyle::underline). HandDrawn comes from a
+// thick underline in an element with hand_drawn_underlines, or a run's
+// UNDERLINE_STYLE_HAND_DRAWN.
+enum class UnderlineKind { Single, Thick, HandDrawn };
+
 struct CharStyle {
     std::string font;          // font table name: a PostScript or family name
     float size_pt = 12;        // RTF default \fs24
     bool bold = false;
     bool italic = false;
     bool underline = false;
+    UnderlineKind underline_kind = UnderlineKind::Single;
     bool strike = false;
     bool caps = false;
     Rgba color;

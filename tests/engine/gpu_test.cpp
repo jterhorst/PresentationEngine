@@ -138,6 +138,44 @@ TEST(Shaders, UyvyAndV210MatchTheCpuReference) {
     dev.destroy_texture(src);
 }
 
+// Fill + key: alpha must survive the conversion (half the pixels are 50% transparent).
+TEST(Shaders, KeyedBgraMatchesTheCpuReference) {
+    auto& dev = *gpu().device;
+    constexpr uint32_t W = 32, H = 4;
+    std::vector<convert_ref::Pixel> px;
+    std::vector<uint16_t> half;
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) {
+            const float a = (x % 2 == 0) ? 0.5f : (x % 3 == 0 ? 0.0f : 1.0f);
+            convert_ref::Pixel p{x / float(W) * a, y / float(H) * a, 0.25f * a, a};
+            for (float* c : {&p.r, &p.g, &p.b, &p.a}) {
+                *c = from_half(to_half(*c));
+                half.push_back(to_half(*c));
+            }
+            px.push_back(p);
+        }
+    rhi::TextureDesc d;
+    d.width = W;
+    d.height = H;
+    const auto src = dev.create_texture(d);
+    dev.upload_texture(src, half.data(), W * 8);
+    const uint32_t words = convert_ref::bgra_row_words(W);
+    const auto out = dev.create_buffer(words * H * 4, "bgra");
+    auto& cmd = dev.begin_frame();
+    cmd.convert_to_buffer(rhi::ConvertKind::BGRA8Keyed, src, out, words);
+    dev.end_frame(nullptr, nullptr);
+    dev.wait_idle();
+    const auto want = convert_ref::to_bgra_keyed(px, W, H, words);
+    const auto* got = static_cast<const uint32_t*>(dev.buffer_contents(out));
+    int worst = 0;
+    for (size_t i = 0; i < want.size(); ++i)
+        for (int s = 0; s < 32; s += 8) worst = std::max(worst, std::abs(int((want[i] >> s) & 0xFF) - int((got[i] >> s) & 0xFF)));
+    EXPECT_LE(worst, 1);
+    EXPECT_EQ(got[3] >> 24, 0u);    // x = 3: fully transparent
+    EXPECT_EQ(got[1] >> 24, 255u);  // x = 1: opaque
+    dev.destroy_texture(src);
+}
+
 // ---- Golden images ---------------------------------------------------------------
 
 TEST(Golden, ReferenceScenesMatchApprovedImages) {

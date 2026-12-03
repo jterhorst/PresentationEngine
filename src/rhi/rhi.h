@@ -38,7 +38,7 @@ enum class Blend : uint8_t {
     Add,                 // ADD
 };
 
-enum class ConvertKind : uint8_t { UYVY, V210 };
+enum class ConvertKind : uint8_t { UYVY, V210, BGRA8Keyed };  // BGRA8Keyed: fill + key, alpha kept
 
 // Records GPU work for one frame. Not thread-safe; one per output per frame.
 class CommandList {
@@ -53,7 +53,8 @@ public:
     virtual void copy_texture(TextureId src, TextureId dst) = 0;  // same size and format
 
     // The output conversion pass (shaders/core/convert.slang).
-    virtual void convert_to_bgra8(TextureId src, TextureId dst) = 0;
+    // keep_alpha: previews of keyed outputs keep their transparency.
+    virtual void convert_to_bgra8(TextureId src, TextureId dst, bool keep_alpha = false) = 0;
     virtual void convert_to_buffer(ConvertKind kind, TextureId src, BufferId dst, uint32_t row_words) = 0;
 };
 

@@ -1,5 +1,6 @@
 // engined: the engine process. Phase 0 prototype modes:
 //
+//   engined --serve [--socket PATH] [--headless] [--fake-sdi]   the engine process
 //   engined --preview <scene.json>...            test preview window (a screen output)
 //   engined --render <scene.json> --at <ms> --out <file.png>
 //   engined --goldens <scene.json>... --out-dir <dir>
@@ -20,7 +21,8 @@
 #include "text/coretext_layout.h"
 
 namespace engine {
-int run_preview(const std::vector<std::string>& scenes);  // preview_window.mm
+int run_preview(const std::vector<std::string>& scenes);                        // preview_window.mm
+int run_serve(const std::vector<std::string>& args, const std::string& exe_dir);  // serve.mm
 }
 
 using namespace engine;
@@ -30,6 +32,7 @@ namespace {
 int usage() {
     std::fprintf(stderr,
                  "usage:\n"
+                 "  engined --serve [--socket PATH] [--headless] [--fake-sdi] [--modules DIR]\n"
                  "  engined --preview <scene.json>...\n"
                  "  engined --render <scene.json> --at <ms> --out <file.png>\n"
                  "  engined --goldens <scene.json>... --out-dir <dir>\n"
@@ -148,6 +151,10 @@ int main(int argc, char** argv) {
     std::vector<std::string> args(argv, argv + argc);
     if (argc < 2) return usage();
     const std::string mode = args[1];
+    if (mode == "--serve") {
+        const auto exe_dir = std::filesystem::absolute(argv[0]).parent_path().string();
+        return run_serve(args, exe_dir);
+    }
     if (mode == "--preview") return run_preview(scene_args(args));
     if (mode == "--render") return render_one(args);
     if (mode == "--goldens") return goldens(args);

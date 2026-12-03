@@ -34,7 +34,7 @@ public:
     void draw_quad(const DrawParams& p, rhi::TextureId t0, rhi::TextureId t1, rhi::Blend blend) override;
     void end_render_pass() override;
     void copy_texture(rhi::TextureId src, rhi::TextureId dst) override;
-    void convert_to_bgra8(rhi::TextureId src, rhi::TextureId dst) override;
+    void convert_to_bgra8(rhi::TextureId src, rhi::TextureId dst, bool keep_alpha) override;
     void convert_to_buffer(rhi::ConvertKind kind, rhi::TextureId src, rhi::BufferId dst, uint32_t row_words) override;
 
     MTL::CommandBuffer* cb = nullptr;
@@ -54,6 +54,8 @@ struct MetalDevice::Impl {
     MTL::ComputePipelineState* to_bgra8 = nullptr;
     MTL::ComputePipelineState* to_uyvy = nullptr;
     MTL::ComputePipelineState* to_v210 = nullptr;
+    MTL::ComputePipelineState* to_bgra8_keyed = nullptr;
+    MTL::ComputePipelineState* scale_to_bgra8 = nullptr;
     MTL::SamplerState* linear_clamp = nullptr;
     std::vector<TextureSlot> textures;
     std::vector<uint32_t> free_textures;
@@ -72,7 +74,7 @@ struct MetalDevice::Impl {
             if (b) b->release();
         for (auto* p : pipelines)
             if (p) p->release();
-        for (auto* p : {to_bgra8, to_uyvy, to_v210})
+        for (auto* p : {to_bgra8, to_uyvy, to_v210, to_bgra8_keyed, scale_to_bgra8})
             if (p) p->release();
         if (linear_clamp) linear_clamp->release();
         if (last_committed) last_committed->release();
@@ -132,9 +134,9 @@ struct MetalDevice::Impl {
         fs->release();
         if (!error.empty()) return false;
 
-        MTL::ComputePipelineState** outs[] = {&to_bgra8, &to_uyvy, &to_v210};
-        const char* entries[] = {"cs_to_bgra8", "cs_to_uyvy", "cs_to_v210"};
-        for (int i = 0; i < 3; ++i) {
+        MTL::ComputePipelineState** outs[] = {&to_bgra8, &to_uyvy, &to_v210, &to_bgra8_keyed, &scale_to_bgra8};
+        const char* entries[] = {"cs_to_bgra8", "cs_to_uyvy", "cs_to_v210", "cs_to_bgra8_keyed", "cs_scale_to_bgra8"};
+        for (int i = 0; i < 5; ++i) {
             MTL::Function* cs = function(entries[i], error);
             if (!cs) return false;
             NS::Error* err = nullptr;
@@ -220,18 +222,23 @@ void MetalCommandList::dispatch(MTL::ComputePipelineState* pso, rhi::TextureId s
     enc->setComputePipelineState(pso);
     enc->setBytes(&params, sizeof(params), 0);
     enc->setTexture(d_.tex(src), 0);
+    enc->setSamplerState(d_.linear_clamp, 0);
     if (out_tex) enc->setTexture(out_tex, 1);
     if (out_buf) enc->setBuffer(out_buf, 0, 2);
     enc->dispatchThreads(MTL::Size(threads_x, threads_y, 1), MTL::Size(16, 16, 1));
     enc->endEncoding();
 }
 
-void MetalCommandList::convert_to_bgra8(rhi::TextureId src, rhi::TextureId dst) {
+void MetalCommandList::convert_to_bgra8(rhi::TextureId src, rhi::TextureId dst, bool keep_alpha) {
     MTL::Texture* s = d_.tex(src);
+    MTL::Texture* d = d_.tex(dst);
     ConvertParams params;
-    params.width = static_cast<uint32_t>(s->width());
-    params.height = static_cast<uint32_t>(s->height());
-    dispatch(d_.to_bgra8, src, params, d_.tex(dst), nullptr, params.width, params.height);
+    params.background = keep_alpha ? 0 : 1;
+    params.width = static_cast<uint32_t>(d->width());
+    params.height = static_cast<uint32_t>(d->height());
+    // Same size: a straight per-pixel pass. Smaller (previews, thumbnails): the scaling kernel.
+    const bool same = s->width() == d->width() && s->height() == d->height();
+    dispatch(same ? d_.to_bgra8 : d_.scale_to_bgra8, src, params, d, nullptr, params.width, params.height);
 }
 
 void MetalCommandList::convert_to_buffer(rhi::ConvertKind kind, rhi::TextureId src, rhi::BufferId dst,
@@ -241,9 +248,18 @@ void MetalCommandList::convert_to_buffer(rhi::ConvertKind kind, rhi::TextureId s
     params.width = static_cast<uint32_t>(s->width());
     params.height = static_cast<uint32_t>(s->height());
     params.row_words = row_words;
-    const bool uyvy = kind == rhi::ConvertKind::UYVY;
-    const uint32_t groups = uyvy ? (params.width + 1) / 2 : (params.width + 5) / 6;
-    dispatch(uyvy ? d_.to_uyvy : d_.to_v210, src, params, nullptr, d_.buffers[dst], groups, params.height);
+    switch (kind) {
+    case rhi::ConvertKind::UYVY:
+        dispatch(d_.to_uyvy, src, params, nullptr, d_.buffers[dst], (params.width + 1) / 2, params.height);
+        break;
+    case rhi::ConvertKind::V210:
+        dispatch(d_.to_v210, src, params, nullptr, d_.buffers[dst], (params.width + 5) / 6, params.height);
+        break;
+    case rhi::ConvertKind::BGRA8Keyed:
+        params.background = 0;  // keep alpha: it becomes the key
+        dispatch(d_.to_bgra8_keyed, src, params, nullptr, d_.buffers[dst], params.width, params.height);
+        break;
+    }
 }
 
 // ---- Device -----------------------------------------------------------------
@@ -358,5 +374,15 @@ rhi::TextureId MetalDevice::wrap_external(MTL::Texture* texture) { return impl_-
 void MetalDevice::set_external(rhi::TextureId id, MTL::Texture* texture) { impl_->textures[id] = {texture, true}; }
 
 MTL::CommandBuffer* MetalDevice::current_command_buffer() const { return impl_->list.cb; }
+
+rhi::TextureId MetalDevice::create_iosurface_texture(IOSurfaceRef surface, uint32_t width, uint32_t height) {
+    auto* desc = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatBGRA8Unorm, width, height, false);
+    desc->setUsage(MTL::TextureUsageShaderRead | MTL::TextureUsageShaderWrite);
+    desc->setStorageMode(MTL::StorageModeShared);
+    MTL::Texture* t = impl_->device->newTexture(desc, surface, 0);
+    return t ? impl_->add(t, false) : rhi::kNoTexture;
+}
+
+MTL::Buffer* MetalDevice::native_buffer(rhi::BufferId id) const { return impl_->buffers[id]; }
 
 }  // namespace engine::rhi_metal

@@ -61,4 +61,16 @@ struct ResourceSizes {
 void resolve(const LiveState& state, Nanos t, const OutputDesc& out, const ResourceSizes& resources,
              RenderList& list);
 
+// A stage layout ready to draw: its elements with text already rasterized
+// (bindings expanded by the engine when the live slide changes).
+struct StageView {
+    const v1::StageLayout* layout = nullptr;  // nullptr: nothing to show (opaque black)
+    std::vector<ElementRef> elements;
+    PerspectiveSpec camera;
+    double canvas_w = 1920, canvas_h = 1080;
+};
+
+// Stage outputs draw their layout instead of the live layer stack.
+void resolve_stage(const StageView& stage, const OutputDesc& out, const ResourceSizes& resources, RenderList& list);
+
 }  // namespace engine

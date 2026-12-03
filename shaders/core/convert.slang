@@ -1,7 +1,8 @@
 // Output conversion: one compute pass from the linear, premultiplied RGBA16F
 // composite to the output's wire format (architecture.md, step 6 "Convert").
 //
-// Screens get sRGB-encoded BGRA8. SDI gets 8-bit UYVY or 10-bit v210, using
+// Screens get sRGB-encoded BGRA8. SDI gets 8-bit UYVY or 10-bit v210, or
+// BGRA8 with alpha for fill + key, using
 // Rec. 709 limited-range coefficients on sRGB-encoded values. The CPU
 // reference in src/render/convert_reference.h must match these kernels.
 //
@@ -67,6 +68,17 @@ void cs_to_uyvy(uint3 id : SV_DispatchThreadID)
     words_out[p.y * params.row_words + id.x] = u | (y0 << 8) | (v << 16) | (y1 << 24);
 }
 
+// Fill + key: one word per pixel, bytes B G R A. Premultiplied fill, alpha as key.
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void cs_to_bgra8_keyed(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= params.size)) return;
+    float4 c = load_display(id.xy);
+    uint4 q = uint4(round(saturate(c) * 255.0));
+    words_out[id.y * params.row_words + id.x] = q.b | (q.g << 8) | (q.r << 16) | (q.a << 24);
+}
+
 uint code10(float x) { return clamp(uint(round(x * 1023.0)), 4u, 1019u); }
 
 // One thread per group of 6 pixels -> 4 little-endian words, the v210 layout:
@@ -95,4 +107,25 @@ void cs_to_v210(uint3 id : SV_DispatchThreadID)
     words_out[base + 1] = y[1] | (cb[1] << 10) | (y[2] << 20);
     words_out[base + 2] = cr[1] | (y[3] << 10) | (cb[2] << 20);
     words_out[base + 3] = y[4] | (cr[2] << 10) | (y[5] << 20);
+}
+
+// Preview and thumbnail downscale: source -> smaller BGRA8, sRGB-encoded.
+// Four bilinear taps per destination pixel (a 2x2 box over the footprint
+// once the scale passes 2:1), so text in previews doesn't shimmer.
+SamplerState linear_clamp : register(s0);
+
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void cs_scale_to_bgra8(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= params.size)) return;
+    float2 inv = 1.0 / float2(params.size);
+    float2 uv = (float2(id.xy) + 0.5) * inv;
+    float2 q = inv * 0.25;
+    float4 c = source.SampleLevel(linear_clamp, uv + float2(-q.x, -q.y), 0)
+             + source.SampleLevel(linear_clamp, uv + float2( q.x, -q.y), 0)
+             + source.SampleLevel(linear_clamp, uv + float2(-q.x,  q.y), 0)
+             + source.SampleLevel(linear_clamp, uv + float2( q.x,  q.y), 0);
+    c *= 0.25;
+    bgra_out.Store(id.xy, float4(encode_srgb(c.rgb), params.background != 0 ? 1.0 : c.a));
 }

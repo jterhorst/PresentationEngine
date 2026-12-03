@@ -4,7 +4,7 @@ An open-source, high-performance presentation engine in the spirit of ProPresent
 
 The macOS app lives in [PresentationMacUI](https://github.com/jterhorst/PresentationMacUI). This repository holds the engine and the **contracts** every client and plugin builds against.
 
-> **Status:** Phase 0 prototype. Metal compositing, perspective 3D, nine blend modes, RTF text through Core Text, image backgrounds, dissolves, the UYVY/v210 conversion and the counter gate run on Apple silicon. DeckLink output and the protocol server come next ([roadmap](docs/architecture.md#roadmap)).
+> **Status:** v1 prototype (Phases 0–1 plus the Mac app). The engine runs as its own process, serves the protocol over a Unix socket, renders with Metal to a screen output and to SDI through the DeckLink module (real cards through the Desktop Video SDK adapter, untested on hardware so far, or a simulated Duo 2), and gates every change on deterministic counters. See [docs/v1-prototype.md](docs/v1-prototype.md) for what works, how to try it, and what's next.
 
 ## Principles
 
@@ -41,7 +41,7 @@ pip install grpcio-tools jsonschema slangpy
 tests/run_all.sh
 ```
 
-## Building the engine (macOS 26+, Apple silicon)
+## Building the engine (macOS 27+, Apple silicon)
 
 ```sh
 brew install cmake ninja protobuf googletest
@@ -49,10 +49,15 @@ pip install slangpy                      # provides the Slang compiler library
 cmake -S . -B build -G Ninja -DPython3_EXECUTABLE=$(which python3)
 cmake --build build
 build/engine_tests                       # CPU, shader, golden-image and counter tests
-build/engined --preview scenes/*.scene.json
+(cd build && ctest)                      # + the module smoke test and the protocol end to end
+build/engined --serve --fake-sdi         # the engine process (a Program window + simulated SDI)
+tools/enginectl/enginectl load scenes/02_lyrics_dissolve.scene.json && tools/enginectl/enginectl next
+build/engined --preview scenes/*.scene.json   # scene viewer, no protocol
 ```
 
 In the preview window: Right/Space next slide, Left previous, Up/Down switch scene, A replay the scene, C clear all, 1–3 clear background / slide / fixtures.
+
+`engined --serve` listens on `~/Library/Application Support/PresentationEngine/engine.sock` (or `--socket`, or `$ENGINE_SOCKET`); `--headless` drops the screen output; `--fake-sdi` adds SDI 1 on `core.decklink-fake`. `enginectl` (Python, needs `grpcio-tools`) speaks the protocol from a terminal: `status`, `load`, `take`, `next`/`prev`, `retake`, `clear`, `thumb`, `watch`.
 
 Other modes: `engined --render <scene> --at <ms> --out f.png`, `--goldens <scenes> --out-dir <dir>`, `--counters <scenes>`.
 Regenerate goldens with `ENGINE_UPDATE_GOLDENS=1 build/engine_tests`, the baseline with `ENGINE_UPDATE_BASELINE=1`.

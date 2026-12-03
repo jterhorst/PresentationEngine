@@ -48,6 +48,13 @@ std::optional<LiveCommand> to_live_command(const v1::Command& command, const Doc
         }
         return c;
     }
+    case v1::Command::kRetake:
+        c.kind = LiveCommand::Kind::Retake;
+        if (command.retake().has_transition_override()) {
+            c.has_transition_override = true;
+            c.transition = to_transition(command.retake().transition_override());
+        }
+        return c;
     case v1::Command::kClearLayer:
         c.kind = LiveCommand::Kind::ClearLayer;
         c.layer = command.clear_layer().layer();

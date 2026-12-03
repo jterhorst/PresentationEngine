@@ -10,7 +10,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(APPLE)
   enable_language(OBJCXX)
-  set(CMAKE_OSX_DEPLOYMENT_TARGET 26.0 CACHE STRING "")
+  set(CMAKE_OSX_DEPLOYMENT_TARGET 27.0 CACHE STRING "")
 endif()
 
 option(ENGINE_BUILD_METAL "Build the Metal backend, text/media seams and engined" ${APPLE})
@@ -47,7 +47,9 @@ add_library(engine_core STATIC
   src/core/resolve.cpp
   src/core/frames_in_flight.cpp
   src/core/reference_scene.cpp
-  src/text/rtf.cpp)
+  src/core/bindings.cpp
+  src/text/rtf.cpp
+  src/text/hand_drawn.cpp)
 target_include_directories(engine_core PUBLIC ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include)
 target_link_libraries(engine_core PUBLIC engine_proto)
 
@@ -73,7 +75,9 @@ if(ENGINE_BUILD_METAL)
     shaders/core/composite.slang fs_composite
     shaders/core/convert.slang cs_to_bgra8
     shaders/core/convert.slang cs_to_uyvy
-    shaders/core/convert.slang cs_to_v210)
+    shaders/core/convert.slang cs_to_v210
+    shaders/core/convert.slang cs_to_bgra8_keyed
+    shaders/core/convert.slang cs_scale_to_bgra8)
 
   # Platform seams for text layout (Core Text) and still-image decode (ImageIO).
   add_library(engine_text_apple STATIC src/text/coretext_layout.cpp src/media/image_decode_apple.cpp)
@@ -85,9 +89,16 @@ if(ENGINE_BUILD_METAL)
     "-framework Metal" "-framework QuartzCore" "-framework Foundation")
 
   add_executable(engined src/engined/main.cpp src/engined/scene_runner.cpp src/engined/png_writer.cpp
-    src/engined/preview_window.mm $<TARGET_OBJECTS:engine_alloc_tracking>)
-  target_link_libraries(engined PRIVATE engine_render rhi_metal engine_text_apple "-framework AppKit")
-  set_source_files_properties(src/engined/preview_window.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+    src/engined/preview_window.mm src/engined/serve.mm src/engined/engine.cpp src/engined/output.cpp
+    src/engined/screen_output.mm src/engined/monitor_window.mm src/engined/module_output.cpp
+    src/engined/module_host.cpp src/engined/socket_server.cpp src/engined/sessions.cpp src/engined/stage.cpp
+    $<TARGET_OBJECTS:engine_alloc_tracking>)
+  target_link_libraries(engined PRIVATE engine_render rhi_metal engine_text_apple
+    "-framework AppKit" "-framework IOSurface")
+  target_include_directories(engined PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  set_source_files_properties(src/engined/preview_window.mm src/engined/serve.mm src/engined/screen_output.mm
+    src/engined/monitor_window.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+  add_dependencies(engined decklink decklink_fake)
 endif()
 
 if(ENGINE_BUILD_TESTS)
@@ -100,6 +111,8 @@ if(ENGINE_BUILD_TESTS)
     tests/engine/resolve_test.cpp
     tests/engine/frames_in_flight_test.cpp
     tests/engine/rtf_test.cpp
+    tests/engine/bindings_test.cpp
+    tests/engine/hand_drawn_test.cpp
     tests/engine/convert_reference_test.cpp
     $<TARGET_OBJECTS:engine_alloc_tracking>)
   target_link_libraries(engine_tests PRIVATE engine_core GTest::gtest_main)
@@ -123,10 +136,26 @@ set_target_properties(fake_decklink PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(decklink MODULE modules/decklink/entry_sdk.cpp)
 target_link_libraries(decklink PRIVATE decklink_core)
+# The Desktop Video SDK stays outside the repo: point at its unzipped folder
+# (the one holding Mac/include). Without it, core.decklink reports no devices.
+set(DECKLINK_SDK_DIR "" CACHE PATH "Blackmagic DeckLink SDK folder (contains Mac/include)")
+if(APPLE AND DECKLINK_SDK_DIR)
+  set(DECKLINK_SDK_INCLUDE "${DECKLINK_SDK_DIR}/Mac/include")
+  if(NOT EXISTS "${DECKLINK_SDK_INCLUDE}/DeckLinkAPIDispatch.cpp")
+    message(FATAL_ERROR "DECKLINK_SDK_DIR: no Mac/include/DeckLinkAPIDispatch.cpp under ${DECKLINK_SDK_DIR}")
+  endif()
+  target_sources(decklink PRIVATE modules/decklink/sdk/sdk_provider.cpp "${DECKLINK_SDK_INCLUDE}/DeckLinkAPIDispatch.cpp")
+  # The SDK's own sources are third-party: no warnings from them.
+  target_include_directories(decklink SYSTEM PRIVATE "${DECKLINK_SDK_INCLUDE}")
+  set_source_files_properties("${DECKLINK_SDK_INCLUDE}/DeckLinkAPIDispatch.cpp" PROPERTIES COMPILE_OPTIONS "-w")
+  target_compile_definitions(decklink PRIVATE DECKLINK_HAVE_SDK)
+  target_link_libraries(decklink PRIVATE "-framework CoreFoundation")
+  message(STATUS "core.decklink: building with the DeckLink SDK at ${DECKLINK_SDK_DIR}")
+endif()
 add_library(decklink_fake MODULE modules/decklink/entry_fake.cpp)
 target_link_libraries(decklink_fake PRIVATE fake_decklink)
 foreach(m decklink decklink_fake)
-  set_target_properties(${m} PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
+  set_target_properties(${m} PROPERTIES PREFIX "" SUFFIX "${CMAKE_SHARED_LIBRARY_SUFFIX}" CXX_VISIBILITY_PRESET hidden)
 endforeach()
 
 if(ENGINE_BUILD_TESTS)
@@ -137,4 +166,9 @@ if(ENGINE_BUILD_TESTS)
   target_include_directories(module_host_smoke PRIVATE ${CMAKE_SOURCE_DIR}/include)
   target_link_libraries(module_host_smoke PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
   add_test(NAME decklink_fake_module_smoke COMMAND module_host_smoke $<TARGET_FILE:decklink_fake>)
+  if(ENGINE_BUILD_METAL)
+    # Phase 1 protocol, end to end: a headless engined with the simulated Duo 2.
+    add_test(NAME protocol COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/engine/protocol_test.py
+             $<TARGET_FILE:engined>)
+  endif()
 endif()

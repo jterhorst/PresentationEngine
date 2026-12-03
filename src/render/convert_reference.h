@@ -69,8 +69,22 @@ inline std::vector<uint32_t> to_v210(const std::vector<Pixel>& px, uint32_t w, u
     return out;
 }
 
+// Keyed BGRA (fill + key): one word per pixel, bytes B G R A. The fill stays
+// premultiplied (a shaped fill, what switchers expect by default); A is the key.
+inline std::vector<uint32_t> to_bgra_keyed(const std::vector<Pixel>& px, uint32_t w, uint32_t h, uint32_t row_words) {
+    std::vector<uint32_t> out(static_cast<size_t>(row_words) * h, 0);
+    for (uint32_t yy = 0; yy < h; ++yy)
+        for (uint32_t x = 0; x < w; ++x) {
+            const Pixel& p = px[yy * w + x];
+            out[yy * row_words + x] = code8(encode_srgb(p.b)) | (code8(encode_srgb(p.g)) << 8) |
+                                      (code8(encode_srgb(p.r)) << 16) | (code8(std::clamp(p.a, 0.0f, 1.0f)) << 24);
+        }
+    return out;
+}
+
 // Row strides as DeckLink expects them.
 inline uint32_t uyvy_row_words(uint32_t w) { return (w * 2 + 3) / 4; }
+inline uint32_t bgra_row_words(uint32_t w) { return w; }
 inline uint32_t v210_row_words(uint32_t w) { return ((w + 47) / 48) * 128 / 4; }
 
 }  // namespace engine::convert_ref

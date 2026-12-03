@@ -13,7 +13,10 @@
 
 #include "rhi/rhi.h"
 
+typedef struct __IOSurface* IOSurfaceRef;
+
 namespace MTL {
+class Buffer;
 class Device;
 class CommandBuffer;
 class Texture;
@@ -47,6 +50,9 @@ public:
     rhi::TextureId wrap_external(MTL::Texture* texture);         // e.g. a CAMetalDrawable's texture
     void set_external(rhi::TextureId id, MTL::Texture* texture);  // swap what an id points at
     MTL::CommandBuffer* current_command_buffer() const;
+    // A BGRA8 texture over an IOSurface (previews shared with UI processes).
+    rhi::TextureId create_iosurface_texture(IOSurfaceRef surface, uint32_t width, uint32_t height);
+    MTL::Buffer* native_buffer(rhi::BufferId id) const;  // for module buffers' native_handle
 
     struct Impl;
 

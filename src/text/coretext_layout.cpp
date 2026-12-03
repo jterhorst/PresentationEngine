@@ -8,13 +8,19 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <map>
+#include <vector>
 
 #include "text/bitmap_context.h"
+#include "text/hand_drawn.h"
 #include "text/rtf.h"
 
 namespace engine {
 
 namespace {
+
+// Marks hand-drawn underline text in the attributed string; Core Text ignores it.
+const CFStringRef kHandDrawnAttribute = CFSTR("engine.handDrawnUnderline");
 
 template <class T>
 struct CF {
@@ -103,13 +109,20 @@ CFMutableAttributedStringRef build_string(const text::StyledText& st, double fon
             const CFIndex at = CFAttributedStringGetLength(s);
             CFAttributedStringReplaceString(s, CFRangeMake(at, 0), text_case);
             const CFRange r = CFRangeMake(at, CFStringGetLength(text_case));
+            // Appended text inherits the previous run's attributes: clear the ones set only when on.
+            CFAttributedStringRemoveAttribute(s, r, kCTUnderlineStyleAttributeName);
+            CFAttributedStringRemoveAttribute(s, r, kCTKernAttributeName);
+            CFAttributedStringRemoveAttribute(s, r, kHandDrawnAttribute);
 
             CF<CTFontRef> font(make_font(run.style, run.style.size_pt * font_scale));
             CF<CGColorRef> color(make_color(run.style.color));
             CFAttributedStringSetAttribute(s, r, kCTFontAttributeName, font);
             CFAttributedStringSetAttribute(s, r, kCTForegroundColorAttributeName, color);
-            if (run.style.underline) {
-                const int32_t style = kCTUnderlineStyleSingle;
+            if (run.style.underline && run.style.underline_kind == text::UnderlineKind::HandDrawn) {
+                CFAttributedStringSetAttribute(s, r, kHandDrawnAttribute, kCFBooleanTrue);
+            } else if (run.style.underline) {
+                const int32_t style =
+                    run.style.underline_kind == text::UnderlineKind::Thick ? kCTUnderlineStyleThick : kCTUnderlineStyleSingle;
                 CF<CFNumberRef> n(CFNumberCreate(nullptr, kCFNumberSInt32Type, &style));
                 CFAttributedStringSetAttribute(s, r, kCTUnderlineStyleAttributeName, n);
             }
@@ -154,7 +167,11 @@ struct Laid {
     CTFrameRef frame = nullptr;
     bool fits = false;
     double text_top = 0, text_bottom = 0;  // in CG coordinates
-    ~Laid() { if (frame) CFRelease(frame); }
+    CFAttributedStringRef string = nullptr;
+    Laid() = default;
+    Laid(const Laid&) = delete;  // owns raw CF references
+    Laid& operator=(const Laid&) = delete;
+    ~Laid() { if (frame) CFRelease(frame); if (string) CFRelease(string); }
 };
 
 void lay_out(const text::StyledText& st, double font_scale, CGPathRef container, CFDictionaryRef frame_attrs,
@@ -164,6 +181,8 @@ void lay_out(const text::StyledText& st, double font_scale, CGPathRef container,
     CF<CFMutableAttributedStringRef> s(build_string(st, font_scale));
     CF<CTFramesetterRef> fs(CTFramesetterCreateWithAttributedString(s));
     out.frame = CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), container, frame_attrs);
+    if (out.string) CFRelease(out.string);
+    out.string = static_cast<CFAttributedStringRef>(CFRetain(s.ref));
     const CFRange visible = CTFrameGetVisibleStringRange(out.frame);
     out.fits = visible.location + visible.length >= CFAttributedStringGetLength(s);
     CFArrayRef lines = CTFrameGetLines(out.frame);
@@ -177,6 +196,110 @@ void lay_out(const text::StyledText& st, double font_scale, CGPathRef container,
     out.text_top = origin_y + first.y + asc;
     CTLineGetTypographicBounds(static_cast<CTLineRef>(CFArrayGetValueAtIndex(lines, n - 1)), &asc, &desc, &lead);
     out.text_bottom = origin_y + last.y - desc;
+}
+
+bool is_space(UniChar c) { return c == ' ' || c == '\t' || c == 0x00A0 || c == '\n' || c == 0x2028; }
+
+std::string utf8(CFStringRef s) {
+    const CFIndex len = CFStringGetLength(s);
+    const CFIndex max = CFStringGetMaximumSizeForEncoding(len, kCFStringEncodingUTF8) + 1;
+    std::string out(static_cast<size_t>(max), '\0');
+    CFIndex used = 0;
+    CFStringGetBytes(s, CFRangeMake(0, len), kCFStringEncodingUTF8, 0, false, reinterpret_cast<UInt8*>(out.data()), max,
+                     &used);
+    out.resize(static_cast<size_t>(used));
+    return out;
+}
+
+// Hand-drawn character ranges [start, end), trimmed of surrounding whitespace (a paragraph's "\n" and U+2028
+// included) and merged across gaps of only spaces so a phrase is one span. Never merges across a paragraph break.
+std::vector<std::pair<CFIndex, CFIndex>> hand_drawn_spans(CFAttributedStringRef s) {
+    std::vector<std::pair<CFIndex, CFIndex>> spans;
+    CFStringRef str = CFAttributedStringGetString(s);
+    const CFIndex n = CFAttributedStringGetLength(s);
+    for (CFIndex i = 0; i < n;) {
+        CFRange r = CFRangeMake(i, 1);
+        const bool on = CFAttributedStringGetAttribute(s, i, kHandDrawnAttribute, &r) != nullptr;
+        const CFIndex end = std::max(i + 1, r.location + r.length);
+        if (on) {
+            CFIndex a = i, b = end;
+            while (b > a && is_space(CFStringGetCharacterAtIndex(str, b - 1))) --b;
+            while (a < b && is_space(CFStringGetCharacterAtIndex(str, a))) ++a;
+            if (b > a) {
+                bool merge = !spans.empty();
+                // The previous range's untrimmed tail and the gap may hold spaces only: any "\n" is a paragraph break.
+                for (CFIndex k = spans.empty() ? 0 : spans.back().second; merge && k < a; ++k)
+                    if (!is_space(CFStringGetCharacterAtIndex(str, k)) || CFStringGetCharacterAtIndex(str, k) == '\n') merge = false;
+                if (merge) spans.back().second = b;
+                else spans.emplace_back(a, b);
+            }
+        }
+        i = end;
+    }
+    return spans;
+}
+
+// Draws every hand-drawn underline in `laid`, behind the glyphs. `origin` is the
+// container's bounding-box origin, which Core Text's line origins are relative to.
+void draw_hand_drawn(CGContextRef ctx, const Laid& laid, CGPoint origin) {
+    const auto spans = hand_drawn_spans(laid.string);
+    if (spans.empty()) return;
+    CFStringRef str = CFAttributedStringGetString(laid.string);
+    CFArrayRef lines = CTFrameGetLines(laid.frame);
+    const CFIndex n = CFArrayGetCount(lines);
+    std::vector<CGPoint> origins(static_cast<size_t>(n));
+    CTFrameGetLineOrigins(laid.frame, CFRangeMake(0, 0), origins.data());
+    std::map<std::string, int> seen;  // normalized phrase -> spans with that text drawn so far
+    for (const auto& [start, end] : spans) {
+        CF<CFStringRef> sub(CFStringCreateWithSubstring(nullptr, str, CFRangeMake(start, end - start)));
+        // Case-fold here (Unicode-aware); normalized_phrase collapses the whitespace. Caps, case and
+        // spacing of the displayed text do not change the phrase.
+        CF<CFMutableStringRef> folded(CFStringCreateMutableCopy(nullptr, 0, sub));
+        CFStringFold(folded, kCFCompareCaseInsensitive, nullptr);
+        const std::string folded_text = utf8(folded);
+        const text::HandDrawnPlan plan = text::hand_drawn_plan(folded_text, seen[text::normalized_phrase(folded_text)]++);
+        int piece = 0;
+        for (CFIndex li = 0; li < n; ++li) {
+            CTLineRef line = static_cast<CTLineRef>(CFArrayGetValueAtIndex(lines, li));
+            const CFRange lr = CTLineGetStringRange(line);
+            CFIndex a = std::max(start, lr.location), b = std::min(end, lr.location + lr.length);
+            while (b > a && is_space(CFStringGetCharacterAtIndex(str, b - 1))) --b;
+            while (a < b && is_space(CFStringGetCharacterAtIndex(str, a))) ++a;
+            if (b <= a) continue;
+            CTFontRef font = static_cast<CTFontRef>(
+                CFAttributedStringGetAttribute(laid.string, a, kCTFontAttributeName, nullptr));
+            CGColorRef color = const_cast<CGColorRef>(static_cast<const CGColor*>(
+                CFAttributedStringGetAttribute(laid.string, a, kCTForegroundColorAttributeName, nullptr)));
+            if (!font || !color) continue;
+            const double em = CTFontGetSize(font);
+            double x0 = CTLineGetOffsetForStringIndex(line, a, nullptr);
+            double x1 = CTLineGetOffsetForStringIndex(line, b, nullptr);
+            if (x1 < x0) std::swap(x0, x1);  // right-to-left pieces run backwards
+            CGContextSaveGState(ctx);
+            CGContextTranslateCTM(ctx, origin.x + origins[li].x + x0,
+                                  origin.y + origins[li].y + CTFontGetUnderlinePosition(font) - 0.08 * em);
+            CGContextSetFillColorWithColor(ctx, color);
+            CGContextSetStrokeColorWithColor(ctx, color);
+            CGContextSetLineCap(ctx, kCGLineCapRound);
+            CGContextSetLineJoin(ctx, kCGLineJoinRound);
+            for (const auto& s : text::hand_drawn_underline(x1 - x0, em, plan.seed_for_piece(piece), plan.style)) {
+                std::vector<CGPoint> pts;
+                pts.reserve(s.points.size());
+                for (const auto& p : s.points) pts.push_back(CGPointMake(p.x, p.y));
+                CGContextBeginPath(ctx);
+                CGContextAddLines(ctx, pts.data(), pts.size());
+                if (s.filled) {
+                    CGContextClosePath(ctx);
+                    CGContextFillPath(ctx);
+                } else {
+                    CGContextSetLineWidth(ctx, s.width);
+                    CGContextStrokePath(ctx);
+                }
+            }
+            CGContextRestoreGState(ctx);
+            ++piece;
+        }
+    }
 }
 
 }  // namespace
@@ -252,6 +375,17 @@ bool CoreTextRasterizer::rasterize(const v1::TextElement& text, double box_w, do
     }
     CGContextScaleCTM(ctx.ref(), scale, scale);
     CGContextTranslateCTM(ctx.ref(), 0, dy);
+    // Text shadow: the first run's (RTF has none). Shadow geometry is in device
+    // pixels and y-up, unlike everything else here.
+    for (const auto& r : text.runs()) {
+        if (!r.style().has_shadow() || r.style().shadow().color().a() <= 0) continue;
+        const auto& sh = r.style().shadow();
+        CF<CGColorRef> color(make_color({sh.color().r(), sh.color().g(), sh.color().b(), sh.color().a()}));
+        CGContextSetShadowWithColor(ctx.ref(), CGSizeMake(sh.offset().x() * scale, -sh.offset().y() * scale),
+                                    sh.blur_radius() * scale, color);
+        break;
+    }
+    draw_hand_drawn(ctx.ref(), *laid, CGPathGetBoundingBox(container).origin);  // behind the glyphs
     CTFrameDraw(laid->frame, ctx.ref());
     ctx.copy_to(out);
     return true;

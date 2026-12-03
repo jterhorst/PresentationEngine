@@ -147,6 +147,7 @@ message TextElement {
   optional Path container = 8;
   repeated Path exclusions = 9;       // areas text wraps around
   TextDirection direction = 10;
+  bool hand_drawn_underlines = 11;    // thick underlines (\ulth) in `rtf` draw as hand-drawn strokes
 }
 
 enum TextDirection {
@@ -173,6 +174,7 @@ message TextStyle {
   float tracking = 9;              // em/1000
   bool underline = 10;
   TextCase text_case = 11;
+  UnderlineStyle underline_style = 12; // with `underline`; HAND_DRAWN implies it
 }
 
 enum TextCase {
@@ -180,6 +182,13 @@ enum TextCase {
   TEXT_CASE_AS_TYPED = 1;
   TEXT_CASE_UPPER = 2;
   TEXT_CASE_LOWER = 3;
+}
+
+enum UnderlineStyle {
+  UNDERLINE_STYLE_UNSPECIFIED = 0;    // single
+  UNDERLINE_STYLE_SINGLE = 1;
+  UNDERLINE_STYLE_THICK = 2;
+  UNDERLINE_STYLE_HAND_DRAWN = 3;     // brush or double-pass stroke, chosen per phrase
 }
 
 message ParagraphStyle {

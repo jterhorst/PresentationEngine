@@ -33,6 +33,7 @@ struct SlideRef {
     const v1::Slide* slide = nullptr;
     uint32_t presentation = 0;
     ContainerRef container;
+    uint64_t content_hash = 0;  // of the slide's serialized bytes; detects edits across revisions
 };
 
 struct FixtureRef {
@@ -48,11 +49,12 @@ struct PresentationRef {
 
 class DocumentIndex {
 public:
-    explicit DocumentIndex(v1::Document document);
+    explicit DocumentIndex(v1::Document document, uint64_t revision = 0);
     DocumentIndex(const DocumentIndex&) = delete;
     DocumentIndex& operator=(const DocumentIndex&) = delete;
 
     const v1::Document& document() const { return document_; }
+    uint64_t revision() const { return revision_; }
     double canvas_width() const { return canvas_w_; }
     double canvas_height() const { return canvas_h_; }
 
@@ -71,6 +73,7 @@ private:
                                const v1::Perspective* own);
 
     v1::Document document_;
+    uint64_t revision_ = 0;
     double canvas_w_ = 1920, canvas_h_ = 1080;
 };
 

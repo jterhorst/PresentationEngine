@@ -155,8 +155,9 @@ private:
         else if (w == "plain") { st_.ch = CharStyle{}; apply_font(st_.font_index); }
         else if (w == "b") st_.ch.bold = on;
         else if (w == "i") st_.ch.italic = on;
-        else if (w == "ul") st_.ch.underline = on;
-        else if (w == "ulnone") st_.ch.underline = false;
+        else if (w == "ul") { st_.ch.underline = on; st_.ch.underline_kind = UnderlineKind::Single; }
+        else if (w == "ulth") { st_.ch.underline = on; st_.ch.underline_kind = on ? UnderlineKind::Thick : UnderlineKind::Single; }
+        else if (w == "ulnone") { st_.ch.underline = false; st_.ch.underline_kind = UnderlineKind::Single; }
         else if (w == "strike") st_.ch.strike = on;
         else if (w == "caps") st_.ch.caps = on;
         else if (w == "f" && has) apply_font(static_cast<int>(n));
@@ -271,7 +272,15 @@ std::string StyledText::plain() const {
 StyledText parse_rtf(std::string_view rtf) { return Parser(rtf).run(); }
 
 StyledText styled_text_of(const engine::v1::TextElement& element) {
-    if (!element.rtf().empty()) return parse_rtf(element.rtf());
+    if (!element.rtf().empty()) {
+        StyledText t = parse_rtf(element.rtf());
+        if (element.hand_drawn_underlines())
+            for (auto& p : t.paragraphs)
+                for (auto& r : p.runs)
+                    if (r.style.underline && r.style.underline_kind == UnderlineKind::Thick)
+                        r.style.underline_kind = UnderlineKind::HandDrawn;
+        return t;
+    }
     StyledText out;
     out.paragraphs.emplace_back();
     ParaStyle para;
@@ -295,6 +304,14 @@ StyledText styled_text_of(const engine::v1::TextElement& element) {
         cs.bold = st.weight() >= 600;
         cs.italic = st.italic();
         cs.underline = st.underline();
+        switch (st.underline_style()) {
+        case engine::v1::UNDERLINE_STYLE_THICK: cs.underline_kind = UnderlineKind::Thick; break;
+        case engine::v1::UNDERLINE_STYLE_HAND_DRAWN:
+            cs.underline = true;
+            cs.underline_kind = UnderlineKind::HandDrawn;
+            break;
+        default: break;
+        }
         cs.caps = st.text_case() == engine::v1::TEXT_CASE_UPPER;
         if (st.has_fill()) cs.color = {st.fill().r(), st.fill().g(), st.fill().b(), st.fill().a()};
         cs.tracking_pt = st.tracking() / 1000.0f * cs.size_pt;

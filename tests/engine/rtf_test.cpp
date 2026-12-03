@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 
 #include "text/rtf.h"
+#include "engine/v1/document.pb.h"
 
 using namespace engine::text;
 
@@ -83,4 +84,47 @@ TEST(Rtf, BlankLinesSurviveAsEmptyParagraphs) {
     StyledText t = parse_rtf("{\\rtf1 one\\par\\par three}");
     ASSERT_EQ(t.paragraphs.size(), 3u);
     EXPECT_EQ(t.plain(), "one\n\nthree");
+}
+
+TEST(Rtf, ThickUnderlineIsItsOwnKind) {
+    StyledText t = parse_rtf("{\\rtf1 a\\ul b\\ulnone c\\ulth d\\ulnone e}");
+    const auto& r = t.paragraphs[0].runs;
+    ASSERT_EQ(r.size(), 5u);
+    EXPECT_FALSE(r[0].style.underline);
+    EXPECT_TRUE(r[1].style.underline);
+    EXPECT_EQ(r[1].style.underline_kind, UnderlineKind::Single);
+    EXPECT_FALSE(r[2].style.underline);
+    EXPECT_TRUE(r[3].style.underline);
+    EXPECT_EQ(r[3].style.underline_kind, UnderlineKind::Thick);
+    EXPECT_TRUE(r[2].style == r[4].style);  // \ulnone resets the kind too
+}
+
+TEST(Rtf, FlaggedElementsDrawThickUnderlinesHandDrawn) {
+    engine::v1::TextElement el;
+    el.set_rtf("{\\rtf1 a \\ulth never fails\\ulnone  b \\ul c\\ulnone}");
+    EXPECT_EQ(styled_text_of(el).paragraphs[0].runs[1].style.underline_kind, UnderlineKind::Thick);
+    el.set_hand_drawn_underlines(true);
+    const auto runs = styled_text_of(el).paragraphs[0].runs;
+    EXPECT_EQ(runs[1].text, "never fails");
+    EXPECT_EQ(runs[1].style.underline_kind, UnderlineKind::HandDrawn);
+    EXPECT_EQ(runs[3].style.underline_kind, UnderlineKind::Single);  // only thick changes
+}
+
+TEST(Rtf, RunUnderlineStyles) {
+    engine::v1::TextElement el;
+    auto* a = el.add_runs();
+    a->set_text("a");
+    a->mutable_style()->set_underline(true);
+    auto* b = el.add_runs();
+    b->set_text("b");
+    b->mutable_style()->set_underline_style(engine::v1::UNDERLINE_STYLE_HAND_DRAWN);
+    auto* c = el.add_runs();
+    c->set_text("c");
+    c->mutable_style()->set_underline(true);
+    c->mutable_style()->set_underline_style(engine::v1::UNDERLINE_STYLE_THICK);
+    const auto r = styled_text_of(el).paragraphs[0].runs;  // by value: the StyledText temporary dies at the ;
+    EXPECT_EQ(r[0].style.underline_kind, UnderlineKind::Single);
+    EXPECT_TRUE(r[1].style.underline);  // HAND_DRAWN implies underline
+    EXPECT_EQ(r[1].style.underline_kind, UnderlineKind::HandDrawn);
+    EXPECT_EQ(r[2].style.underline_kind, UnderlineKind::Thick);
 }

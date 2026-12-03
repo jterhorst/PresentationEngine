@@ -107,3 +107,72 @@ TEST(LiveState, SlideActionsShowFixturesAndSetTheBackground) {
     EXPECT_EQ(state.slide, kNone);
     EXPECT_EQ(state.background, nullptr);
 }
+
+namespace {
+LiveCommand load_cmd(const DocumentIndex* d) {
+    LiveCommand c;
+    c.kind = LiveCommand::Kind::LoadDocument;
+    c.document = d;
+    return c;
+}
+LiveCommand take_cmd(uint32_t i) {
+    LiveCommand c;
+    c.kind = LiveCommand::Kind::TakeSlide;
+    c.index = i;
+    return c;
+}
+}  // namespace
+
+TEST(LiveState, ANewRevisionNeverRedisplaysTheLiveSlide) {
+    auto v1doc = test_docs::three_slides();
+    LiveState state;
+    state.apply(load_cmd(v1doc.get()), 0);
+    state.apply(take_cmd(1), 0);
+
+    // Revision 2: same document, slide s1 edited.
+    v1::Document edited = v1doc->document();
+    edited.mutable_presentations(0)->mutable_slides(1)->mutable_elements(0)->mutable_transform()->mutable_position()->set_x(999);
+    DocumentIndex rev2(std::move(edited), 2);
+    state.apply(load_cmd(&rev2), 10);
+
+    EXPECT_EQ(state.slide_doc, v1doc.get()) << "keeps rendering the version it was taken with";
+    EXPECT_TRUE(state.slide_stale);
+    EXPECT_TRUE(state.references(v1doc.get()));
+
+    LiveCommand retake;
+    retake.kind = LiveCommand::Kind::Retake;
+    ASSERT_TRUE(state.apply(retake, 20));
+    EXPECT_EQ(state.slide_doc, &rev2);
+    EXPECT_EQ(state.slide, 1u);
+    EXPECT_FALSE(state.slide_stale);
+    EXPECT_FALSE(state.references(v1doc.get())) << "the old revision can now be released";
+}
+
+TEST(LiveState, AnUnchangedSlideIsNotStale) {
+    auto a = test_docs::three_slides();
+    LiveState state;
+    state.apply(load_cmd(a.get()), 0);
+    state.apply(take_cmd(0), 0);
+    v1::Document copy = a->document();
+    copy.mutable_presentations(0)->mutable_slides(2)->set_label("only s2 changed");
+    DocumentIndex rev2(std::move(copy), 2);
+    state.apply(load_cmd(&rev2), 1);
+    EXPECT_FALSE(state.slide_stale);
+}
+
+TEST(LiveState, RemovingTheLiveSlideMarksItStaleAndRetakeFails) {
+    auto a = test_docs::three_slides();
+    LiveState state;
+    state.apply(load_cmd(a.get()), 0);
+    state.apply(take_cmd(2), 0);
+    ASSERT_EQ(state.fixture_count, 1u);
+    v1::Document copy = a->document();
+    copy.mutable_presentations(0)->mutable_slides()->RemoveLast();
+    DocumentIndex rev2(std::move(copy), 2);
+    state.apply(load_cmd(&rev2), 1);
+    EXPECT_TRUE(state.slide_stale);
+    EXPECT_EQ(state.fixture_count, 1u) << "fixtures follow the new revision by id";
+    LiveCommand retake;
+    retake.kind = LiveCommand::Kind::Retake;
+    EXPECT_FALSE(state.apply(retake, 2));
+}
